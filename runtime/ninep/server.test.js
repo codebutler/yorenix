@@ -281,8 +281,324 @@ describe("write round-trips to the VFS", () => {
   });
 });
 
+describe("backend failures reach the client", () => {
+  const O_RDWR = 2;
+  const O_TRUNC = 0o1000;
+  const stored = async (base, path) => dec(await (await base.readBlob(path)).arrayBuffer());
+
+  // `unreadable` paths fail in readBlob; writers keep their bytes until close,
+  // which fails while `full` is set.
+  function failingVfs(base, state) {
+    return {
+      stat: async (path) => {
+        const rec = await base.stat(path);
+        if (!rec || !state.sizeless) return rec;
+        const { size: _, ...rest } = rec;
+        return rest;
+      },
+      list: (path) => base.list(path),
+      mkdir: (path) => base.mkdir(path),
+      remove: (path) => base.remove(path),
+      move: (from, to) => base.move(from, to),
+      write: (path, record) => base.write(path, record),
+      readBlob: (path) =>
+        state.unreadable === path
+          ? Promise.reject(new Error("connection lost"))
+          : base.readBlob(path),
+      async openWrite(path, opts) {
+        let bytes = opts.append ? await base.readBlob(path) : new Blob([]);
+        if (!opts.append) await base.write(path, { type: "file", blob: bytes, size: 0 });
+        let closed = false;
+        let dirty = false;
+        const save = async () => {
+          if (!dirty) return;
+          await state.wait;
+          if (state.full) throw Object.assign(new Error("no space"), { code: "ENOSPC" });
+          await base.write(path, { type: "file", blob: bytes, size: bytes.size });
+        };
+        return {
+          get size() {
+            return bytes.size;
+          },
+          write: async (data) => {
+            if (closed) throw new Error("closed");
+            bytes = new Blob([bytes, data]);
+            dirty = true;
+          },
+          truncate: async (size) => {
+            bytes = bytes.slice(0, size);
+            dirty = true;
+          },
+          flush: save,
+          close: async () => {
+            if (closed) return;
+            closed = true;
+            try {
+              await save();
+            } catch (error) {
+              closed = false;
+              throw error;
+            }
+          },
+        };
+      },
+    };
+  }
+
+  let state, root;
+  beforeEach(async () => {
+    state = { full: false, sizeless: false, unreadable: "" };
+    c = client(createNinePServer({ vfs: failingVfs(vfs, state) }));
+    root = await mount(c);
+  });
+  const open = async (name, flags = O_RDWR) => {
+    const { fid } = await walk(c, root, ["Home", name]);
+    return { fid, reply: await c.rpc({ type: P9.Tlopen, fid, flags }) };
+  };
+  const write = (fid, offset, text) =>
+    c.rpc({ type: P9.Twrite, fid, offset, data: new TextEncoder().encode(text) });
+
+  test("a file that cannot be read is an error, not an empty file", async () => {
+    const { fid } = await open("notes.txt");
+    state.unreadable = "/Home/notes.txt";
+    const read = await c.rpc({ type: P9.Tread, fid, offset: 0, count: 100 });
+    expect(read).toMatchObject({ type: P9.Rlerror, ecode: E.IO });
+  });
+
+  test("a write or a resize that needs an unreadable file fails and leaves it alone", async () => {
+    const { fid } = await open("notes.txt");
+    state.unreadable = "/Home/notes.txt";
+    expect((await write(fid, 3, "Y")).type).toBe(P9.Rlerror);
+    const valid = 8; // P9_SETATTR_SIZE
+    const attrs = {
+      type: P9.Tsetattr,
+      mode: 0,
+      uid: 0,
+      gid: 0,
+      atime_sec: 0,
+      atime_nsec: 0,
+      mtime_sec: 0,
+      mtime_nsec: 0,
+    };
+    expect((await c.rpc({ ...attrs, fid, valid, size: 40 })).type).toBe(P9.Rlerror);
+    expect(await stored(vfs, "/Home/notes.txt")).toBe("hello world");
+  });
+
+  test("a size that cannot be told is an error, not zero", async () => {
+    const { fid } = await walk(c, root, ["Home", "notes.txt"]);
+    state.sizeless = true;
+    const getattr = () => c.rpc({ type: P9.Tgetattr, fid, request_mask: 0x7ffn });
+    expect((await getattr()).size).toBe(11);
+    state.unreadable = "/Home/notes.txt";
+    expect(await getattr()).toMatchObject({ type: P9.Rlerror, ecode: E.IO });
+  });
+
+  test("a second open hears that the first writer cannot be saved, and no byte is lost", async () => {
+    const first = await open("notes.txt", O_RDWR | O_TRUNC);
+    await write(first.fid, 0, "first ");
+    state.full = true;
+    const second = await open("notes.txt");
+    expect(second.reply).toMatchObject({ type: P9.Rlerror, ecode: E.NOSPC });
+    // The first goes on where it was; nothing is filled with zeros.
+    expect((await write(first.fid, 6, "second")).type).toBe(P9.Rwrite);
+    state.full = false;
+    expect((await c.rpc({ type: P9.Tclunk, fid: first.fid })).type).toBe(P9.Rclunk);
+    expect(await stored(vfs, "/Home/notes.txt")).toBe("first second");
+  });
+
+  test("a write that arrives while another open closes the writer is not refused", async () => {
+    const first = await open("notes.txt", O_RDWR | O_TRUNC);
+    await write(first.fid, 0, "first ");
+    let go;
+    state.wait = new Promise((resolve) => (go = resolve));
+    const second = open("notes.txt");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const more = write(first.fid, 6, "second");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    go();
+    expect((await second).reply.type).toBe(P9.Rlopen);
+    expect((await more).type).toBe(P9.Rwrite);
+    await c.rpc({ type: P9.Tclunk, fid: first.fid });
+    await c.rpc({ type: P9.Tclunk, fid: (await second).fid });
+    expect(await stored(vfs, "/Home/notes.txt")).toBe("first second");
+  });
+
+  test("a clunk that cannot save reports it and still ends the fid", async () => {
+    const { fid } = await open("notes.txt", O_RDWR | O_TRUNC);
+    await write(fid, 0, "lost");
+    state.full = true;
+    const clunk = () => c.rpc({ type: P9.Tclunk, fid });
+    expect(await clunk()).toMatchObject({ type: P9.Rlerror, ecode: E.NOSPC });
+    expect(await clunk()).toMatchObject({ type: P9.Rlerror, ecode: E.BADF });
+    // Nothing of it stays in the way of the next one.
+    expect((await open("notes.txt")).reply.type).toBe(P9.Rlopen);
+  });
+
+  test("a file whose writer fails can be removed, and Tversion still starts over", async () => {
+    const { fid } = await open("notes.txt", O_RDWR | O_TRUNC);
+    await write(fid, 0, "lost");
+    state.full = true;
+    expect((await c.rpc({ type: P9.Tremove, fid })).type).toBe(P9.Rremove);
+    expect(await vfs.stat("/Home/notes.txt")).toBeNull();
+    const again = await open("Docs");
+    expect(again.reply.type).toBe(P9.Rlopen);
+    root = await mount(c);
+    expect((await walk(c, root, ["Home"])).qids).toHaveLength(1);
+  });
+});
+
+describe("reading in parts", () => {
+  const O_RDWR = 2;
+  // Counts what is asked of the backend; `state` changes how it answers.
+  function rangedVfs(base, log, state) {
+    const over = {
+      readBlob(path) {
+        log.push("whole");
+        return base.readBlob(path);
+      },
+      async openRead(path) {
+        log.push("open");
+        if (state.none) return null;
+        if (state.refuses) throw Object.assign(new Error("gone"), { code: "EACCES" });
+        const blob = await base.readBlob(path);
+        return {
+          size: blob.size,
+          async read(offset, count) {
+            log.push(`${offset}+${count}`);
+            if (state.empty) return new Uint8Array(0);
+            const end = Math.min(blob.size, offset + Math.min(count, state.most ?? count));
+            return new Uint8Array(await blob.slice(offset, end).arrayBuffer());
+          },
+          close: async () => void log.push("close"),
+        };
+      },
+    };
+    return new Proxy(streamingVfs(base, { opens: 0, reads: 0, writes: 0, closes: 0 }), {
+      get: (target, prop) => over[prop] ?? Reflect.get(target, prop),
+    });
+  }
+
+  let log, state, root;
+  beforeEach(async () => {
+    log = [];
+    state = {};
+    c = client(createNinePServer({ vfs: rangedVfs(vfs, log, state) }));
+    root = await mount(c);
+  });
+  const open = async (flags = 0) => {
+    const { fid } = await walk(c, root, ["Home", "notes.txt"]);
+    expect((await c.rpc({ type: P9.Tlopen, fid, flags })).type).toBe(P9.Rlopen);
+    return fid;
+  };
+  const read = async (fid, offset, count) => {
+    const reply = await c.rpc({ type: P9.Tread, fid, offset, count });
+    return reply.type === P9.Rread ? dec(reply.data) : reply.ecode;
+  };
+  const write = (fid, offset, text) =>
+    c.rpc({ type: P9.Twrite, fid, offset, data: new TextEncoder().encode(text) });
+
+  test("a file is opened once and asked for no more than the guest wants", async () => {
+    const fid = await open();
+    expect(await read(fid, 0, 4)).toBe("hell");
+    expect(await read(fid, 4, 4)).toBe("o wo");
+    expect(await read(fid, 8, 100)).toBe("rld");
+    expect(await read(fid, 11, 100)).toBe("");
+    expect(await read(fid, 500, 100)).toBe("");
+    await c.rpc({ type: P9.Tclunk, fid });
+    expect(log).toEqual(["open", "0+4", "4+4", "8+3", "close"]);
+  });
+
+  test("short parts are put together, and none before the end is an error", async () => {
+    const fid = await open();
+    state.most = 3;
+    expect(await read(fid, 0, 8)).toBe("hello wo");
+    state.empty = true;
+    expect(await read(fid, 0, 8)).toBe(E.IO);
+    state.empty = false;
+    expect(await read(fid, 0, 8)).toBe("hello wo");
+  });
+
+  test("an open that fails is told, and tried again", async () => {
+    const fid = await open();
+    state.refuses = true;
+    expect(await read(fid, 0, 8)).toBe(E.ACCES);
+    state.refuses = false;
+    expect(await read(fid, 0, 8)).toBe("hello wo");
+  });
+
+  test("a backend may give a file only whole", async () => {
+    const fid = await open();
+    state.none = true;
+    expect(await read(fid, 6, 3)).toBe("wor");
+    expect(await read(fid, 9, 3)).toBe("ld");
+    expect(log).toEqual(["open", "whole", "whole"]);
+  });
+
+  test("a reader sees what is written, through its own fid or another", async () => {
+    const reader = await open();
+    const writer = await open(O_RDWR);
+    expect(await read(reader, 0, 5)).toBe("hello");
+    expect(await read(writer, 0, 5)).toBe("hello");
+    vfs._tick = () => vfs._clock; // the time stands still
+    await write(writer, 11, "!");
+    expect(await read(reader, 6, 20)).toBe("world!");
+    expect(await read(writer, 6, 20)).toBe("world!");
+    await write(writer, 0, "J");
+    expect(await read(reader, 0, 5)).toBe("Jello");
+    await c.rpc({ type: P9.Tclunk, fid: writer });
+    expect(await read(reader, 0, 20)).toBe("Jello world!");
+    // By the backend's own doing: the record says so.
+    vfs._clock += 1000;
+    await vfs.write("/Home/notes.txt", { type: "file", bytes: new TextEncoder().encode("anew") });
+    expect(await read(reader, 0, 20)).toBe("anew");
+    await c.rpc({ type: P9.Tclunk, fid: reader });
+    expect(log.filter((entry) => entry === "close")).toHaveLength(
+      log.filter((entry) => entry === "open").length,
+    );
+  });
+
+  test("a file is opened for writing only when the guest may write", async () => {
+    const stats = { opens: 0, reads: 0, writes: 0, closes: 0 };
+    c = client(createNinePServer({ vfs: streamingVfs(vfs, stats) }));
+    root = await mount(c);
+    await open(0);
+    expect(stats.opens).toBe(0);
+    await open(O_RDWR);
+    expect(stats.opens).toBe(1);
+  });
+});
+
 describe("O_TRUNC on open", () => {
   const O_TRUNC = 0x200;
+  test("a file that cannot be emptied is not open, unless it is read-only", async () => {
+    for (const [code, ecode] of [
+      ["ENOSPC", E.NOSPC],
+      ["EACCES", E.ACCES],
+      ["EROFS", null],
+    ]) {
+      for (const how of ["openWrite", "write"]) {
+        const fails = async () => {
+          throw Object.assign(new Error("refused"), { code });
+        };
+        const backend = new Proxy(vfs, {
+          get(target, prop) {
+            if (prop === how) return fails;
+            const value = Reflect.get(target, prop);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        c = client(createNinePServer({ vfs: backend }));
+        const { fid } = await walk(c, await mount(c), ["Home", "notes.txt"]);
+        const reply = await c.rpc({ type: P9.Tlopen, fid, flags: 1 | O_TRUNC });
+        if (ecode === null) expect(reply.type).toBe(P9.Rlopen);
+        else expect(reply).toMatchObject({ type: P9.Rlerror, ecode });
+        expect(dec(await (await vfs.readBlob("/Home/notes.txt")).arrayBuffer())).toBe(
+          "hello world",
+        );
+      }
+    }
+  });
+
   test("opening with O_TRUNC empties the file before the first write", async () => {
     const root = await mount(c);
     const { fid } = await walk(c, root, ["Home", "notes.txt"]);

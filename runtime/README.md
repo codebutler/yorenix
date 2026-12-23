@@ -100,6 +100,12 @@ interface Vfs {
   stat(path: string): Promise<VfsEntry>;
   list(path: string): Promise<VfsEntry[]>;
   readBlob(path: string): Promise<Blob>;
+  // Optional: read a file in parts, instead of `readBlob` for each piece a guest reads.
+  openRead?(path: string): Promise<{
+    size: number;
+    read(offset: number, count: number): Promise<Uint8Array>;
+    close(): Promise<void>;
+  } | null>;
   write(path: string, rec: object): Promise<void>;
   mkdir(path: string): Promise<void>;
 }
@@ -108,6 +114,9 @@ interface Vfs {
 `VfsEntry` fields: `{ id, type, name, path, modifiedAt, size?, target? }`.
 `type` is `'folder'` | `'alias'` | anything else (a byte file).
 Errors are thrown as `Error` with a `.code` (`ENOENT`, `EEXIST`, `EROFS`, …).
+The guest sees them: a file that cannot be read is an I/O error, never an empty file,
+and an open with `O_TRUNC` that cannot empty the file fails, unless the file is
+read-only (`EROFS`): then the first write fails.
 
 ## Running
 
