@@ -103,6 +103,7 @@ export interface VfsWriter {
   write(bytes: Uint8Array): Promise<void>;
   truncate(size: number): Promise<void>;
   flush(): Promise<void>;
+  /** May be called again after it failed: the writer still has its bytes. */
   close(): Promise<void>;
 }
 
@@ -154,6 +155,8 @@ interface Fid {
   writer?: VfsWriter | null;
   /** The path this fid's deferred writer owns (see closeConflictingWriter). */
   writerPath?: string | null;
+  /** While the writer is being closed: requests are answered concurrently. */
+  closing?: Promise<void> | null;
 }
 
 // Per-connection (cid) state: negotiated msize + the fid namespace.
@@ -194,6 +197,8 @@ const CODE_TO_ERRNO: Record<string, number> = {
   ENOTDIR: E.NOTDIR,
   EISDIR: E.ISDIR,
   EINVAL: E.INVAL,
+  EFBIG: E.FBIG,
+  ENOSPC: E.NOSPC,
   EROFS: E.ROFS,
   ENOTEMPTY: E.NOTEMPTY,
   ENOSYS: E.NOSYS,
@@ -380,20 +385,14 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
     if (rec.type === "folder") return 0;
     if (rec.type === "alias") return rec.target ? enc.encode(rec.target).length : 0;
     if (typeof rec.size === "number") return rec.size;
-    try {
-      return (await vfs.readBlob(rec.path)).size;
-    } catch {
-      return 0;
-    }
+    return (await vfs.readBlob(rec.path)).size;
   }
 
+  // A file that cannot be read is an error, never an empty one: `mv` would keep
+  // the empty copy and remove the original.
   async function readBytes(vfs: NinePVfs, path: string): Promise<Uint8Array> {
-    try {
-      const blob = await vfs.readBlob(path);
-      return new Uint8Array(await blob.arrayBuffer());
-    } catch {
-      return new Uint8Array(0);
-    }
+    const blob = await vfs.readBlob(path);
+    return new Uint8Array(await blob.arrayBuffer());
   }
   // Backends without openWrite() use read-modify-write of the whole record.
   // Byte writes from Linux land as a `file` record regardless of the prior
@@ -431,16 +430,29 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
     return owners;
   }
 
+  // A writer that cannot be closed (a full disk) stays the fid's, with the bytes
+  // it holds: whoever asked hears of it, and the fid may go on and try again.
   async function closeWriter(f: Fid): Promise<void> {
-    const writer = f?.writer;
-    const path = f?.writerPath;
+    if (f.closing) return f.closing;
+    const writer = f.writer;
+    if (!writer) return;
+    f.closing = writer.close();
+    try {
+      await f.closing;
+    } finally {
+      f.closing = null;
+    }
+    if (f.writer === writer) dropWriter(f);
+  }
+
+  function dropWriter(f: Fid): void {
+    const path = f.writerPath;
     f.writer = null;
     f.writerPath = null;
     if (path) {
       const owners = ownersFor(f.vfs);
       if (owners.get(path) === f) owners.delete(path);
     }
-    if (writer) await writer.close();
   }
 
   async function closeConflictingWriter(f: Fid): Promise<void> {
@@ -489,7 +501,9 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
       case P9.Tversion: {
         const c = conn(cid);
         c.msize = Math.min(m.msize || 8192, maxMsize);
-        await Promise.all([...c.fids.values()].map(closeWriter));
+        // Whoever wrote is gone, so nobody can be told of a writer that fails.
+        await Promise.allSettled([...c.fids.values()].map(closeWriter));
+        for (const f of c.fids.values()) dropWriter(f);
         c.fids.clear(); // Tversion resets this connection's state
         negotiatedMsize = c.msize;
         const version = String(m.version || "").startsWith("9P2000.L") ? DOTL_VERSION : "unknown";
@@ -567,7 +581,8 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
             await closeWriter(f);
             const rec = await f.vfs.stat(f.path);
             if (rec && rec.type !== "folder") {
-              const cur = await readBytes(f.vfs, f.path);
+              // Emptied, a file need not be read.
+              const cur = m.size ? await readBytes(f.vfs, f.path) : new Uint8Array(0);
               const out = new Uint8Array(m.size);
               out.set(cur.subarray(0, Math.min(cur.length, m.size)));
               await writeBytes(f.vfs, f.path, out);
@@ -596,6 +611,8 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
         const f = getFid(cid, m.fid);
         const rec = await f.vfs.stat(f.path);
         if (!rec) throw p9err(E.NOENT);
+        // What another fid wrote must be kept before this one looks.
+        if (rec.type !== "folder") await closeConflictingWriter(f);
         // Honor O_TRUNC: empty the file on open (what `>` redirection does).
         // Best-effort — a read-only target just stays as-is.
         if (m.flags & O_TRUNC && rec.type !== "folder") {
@@ -670,6 +687,8 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
         const f = getFid(cid, m.fid);
         const data = m.data;
         await closeConflictingWriter(f);
+        // Another fid may be closing this one's writer: its error is that one's.
+        await f.closing?.catch(() => {});
         // A conflicting fid may have closed this fid's deferred writer. Reopen
         // at the now-durable EOF when the guest continues sequentially.
         if (!f.writer && typeof f.vfs.openWrite === "function") {
@@ -708,14 +727,20 @@ export function createNinePServer(opts: NinePServerOptions): NinePServer {
       }
 
       case P9.Tclunk: {
-        await closeWriter(getFid(cid, m.fid));
-        conn(cid).fids.delete(m.fid);
+        const f = getFid(cid, m.fid);
+        conn(cid).fids.delete(m.fid); // gone for the client, whatever comes of it
+        try {
+          await closeWriter(f);
+        } finally {
+          dropWriter(f);
+        }
         return { type: P9.Rclunk };
       }
 
       case P9.Tremove: {
         const f = getFid(cid, m.fid);
-        await closeWriter(f);
+        await closeWriter(f).catch(() => {}); // it is about to go
+        dropWriter(f);
         await f.vfs.remove(f.path);
         conn(cid).fids.delete(m.fid); // remove clunks the fid even on success
         return { type: P9.Rremove };

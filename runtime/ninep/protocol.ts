@@ -118,6 +118,7 @@ export const E = {
   ISDIR: 21,
   INVAL: 22,
   FBIG: 27,
+  NOSPC: 28,
   ROFS: 30,
   NAMETOOLONG: 36,
   NOSYS: 38,

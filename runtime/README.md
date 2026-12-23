@@ -108,6 +108,7 @@ interface Vfs {
 `VfsEntry` fields: `{ id, type, name, path, modifiedAt, size?, target? }`.
 `type` is `'folder'` | `'alias'` | anything else (a byte file).
 Errors are thrown as `Error` with a `.code` (`ENOENT`, `EEXIST`, `EROFS`, …).
+The guest sees them: a file that cannot be read is an I/O error, never an empty file.
 
 ## Running
 
