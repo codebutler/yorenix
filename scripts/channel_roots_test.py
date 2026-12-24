@@ -60,6 +60,7 @@ class ChannelRoots(unittest.TestCase):
                 "--option",
                 "/nix/store/../../etc/passwd",
                 "/nix/store/" + "e" * 32 + "-guest-cc",
+                "/nix/store/" + "4" * 32 + "-" + "a" * 212,
                 "",
             ):
                 for line in (

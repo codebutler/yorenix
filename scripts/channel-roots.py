@@ -15,9 +15,9 @@ is not ends the program with nothing printed.
 import re
 import sys
 
-# Nix's own alphabet for the hash: a "path" outside it is no store path to nix.
+# Nix's own alphabet and longest name: anything else is no store path to nix.
 STORE_PATH = re.compile(
-    r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]+", re.ASCII
+    r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]{1,211}", re.ASCII
 )
 PACKAGE = re.compile(
     r'  ([0-9A-Za-z][0-9A-Za-z._+-]*) = \{ type = "derivation"; name = "[^"\\$]*";'

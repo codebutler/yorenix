@@ -26,6 +26,7 @@
 #
 # <*-v> = that linux.iso's sha256 (content-addressed → immutable, safe to cache
 # forever; republishing identical bytes is idempotent, new bytes get a fresh key).
+# The catalogs' <v> is the sha256 of the two of them, by the same rule.
 # `latest.json` retains the legacy top-level MMU fields for older yore-pc builds
 # and adds `defaultVariant` + `variants.{mmu,nommu}` for dual-mode clients.
 #
@@ -139,8 +140,8 @@ fi
 echo "==> preflight (tools + credentials) …"
 command -v rclone >/dev/null || {
   echo "ERROR: rclone is not installed. linux.iso is uploaded with rclone" >&2
-  echo "       (it outgrew wrangler's 300 MiB single-file cap). In CI add:" >&2
-  echo "         - run: curl -fsSL https://rclone.org/install.sh | sudo bash" >&2
+  echo "       (it outgrew wrangler's 300 MiB single-file cap). In CI use" >&2
+  echo "       scripts/install-rclone.sh." >&2
   exit 1
 }
 command -v cachix >/dev/null || {
@@ -401,15 +402,34 @@ CHANNEL_ROOTS=$(python3 "$ROOT/scripts/channel-roots.py" "$SYSTEM_MMU" "$SYSTEM_
 
 # The cache drops its least recently used paths once its storage is full, and
 # only a pin keeps one. A pin covers everything its path refers to; the last
-# three revisions stay, for computers that still have an earlier channel.
+# three revisions stay, for computers that still have an earlier channel. Every
+# pin is a revision, the same path again included, so one that is already the
+# latest is left alone: publishing again would push an earlier channel out.
 pin_channel() {
+  local _name _path _latest
+  _latest=$(curl -fsS --max-time 30 --retry 3 --retry-delay 2 \
+    "https://app.cachix.org/api/v1/cache/$CACHIX_NAME/pin" | python3 -c '
+import json, sys
+for pin in json.load(sys.stdin):
+    print(pin["name"], (pin.get("lastRevision") or {}).get("storePath"))')
+  while read -r _name _path; do
+    if grep -Fxq -- "$_name $_path" <<< "$_latest"; then
+      echo "    $_name is pinned"
+      continue
+    fi
+    echo "    $_name → $_path"
+    cachix pin "$CACHIX_NAME" "$_name" "$_path" --keep-revisions 3 </dev/null
+  done <<< "$CHANNEL_ROOTS"
+}
+
+# Uploads whatever of it the cache does not have.
+push_channel() {
   local _name _path
   while read -r _name _path; do
     echo "    $_name → $_path"
     # Fetches the path if it is not here; never builds a .drv.
     "${NIX[@]}" build --max-jobs 0 --no-link -- "$_path" </dev/null
     cachix push "$CACHIX_NAME" "$_path" </dev/null
-    cachix pin "$CACHIX_NAME" "$_name" "$_path" --keep-revisions 3 </dev/null
   done <<< "$CHANNEL_ROOTS"
 }
 
@@ -457,7 +477,10 @@ INST_URL_NOMMU="$PUBLIC_BASE_URL/packages/linux/$INST_VERSION_NOMMU/linux-instal
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   NIX_CACHE_URL="$LIVE_NIX_CACHE_URL"
 else
-  NIX_CACHE_URL="$PUBLIC_BASE_URL/cachix/$VERSION"
+  # The catalogs have a version of their own, by their content: under the image's
+  # hash, new catalogs for an unchanged image would replace the live ones.
+  CATALOG_VERSION=$(cat "$CACHE/pkgs.nix" "$CACHE/paths.nix" | sha256sum | cut -d' ' -f1)
+  NIX_CACHE_URL="$PUBLIC_BASE_URL/cachix/$CATALOG_VERSION"
 fi
 
 # latest.json keeps the original top-level MMU pointer byte-for-field compatible
@@ -589,12 +612,12 @@ if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ "${DRY_RUN:-}" = "true" ]; then
     echo "  # ONLY the nix-wasm catalogs (pkgs.nix + paths.nix); nars come from Cachix (#78)"
     ( cd "$CACHE" && find . -maxdepth 1 -type f \( -name pkgs.nix -o -name paths.nix \) -print0 | while IFS= read -r -d '' f; do
         REL="${f#./}"
-        echo "  bunx $WRANGLER r2 object put \"$BUCKET/linux/$VERSION/nix-cache/$REL\" \\"
+        echo "  bunx $WRANGLER r2 object put \"$BUCKET/linux/$CATALOG_VERSION/nix-cache/$REL\" \\"
         echo "    --file \"$CACHE/$REL\" --content-type application/octet-stream --remote"
       done )
     echo ""
   fi
-  echo "  # pinned in $CACHIX_NAME, then fetched once more, before the pointer moves"
+  echo "  # pushed to $CACHIX_NAME, fetched back, and pinned, before anything is uploaded"
   sed 's/^/  /' <<< "$CHANNEL_ROOTS"
   echo ""
   echo "  # flip the pointer LAST (served no-cache → picked up immediately)"
@@ -611,8 +634,10 @@ fi
 
 # ---------------------------------------------------------------------------
 # 4. Real upload — CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID must be set.
-#    Order matters: upload the immutable image + cache FIRST, flip latest.json
-#    LAST, so a client never resolves a pointer to bytes that aren't up yet.
+#    Order matters: push to the cache, fetch all of it back, pin it, upload the
+#    images and catalogs, and flip latest.json LAST. Everything before the flip
+#    has an address made from its own content, so a publish that fails leaves the
+#    live channel as it was.
 # ---------------------------------------------------------------------------
 
 # Preflight: wrangler must actually RUN. On too-old Node it prints a "requires
@@ -626,6 +651,17 @@ case "$WRANGLER_OUT" in
     echo "ERROR: wrangler cannot run in this environment:" >&2; echo "$WRANGLER_OUT" >&2; exit 1;;
 esac
 echo "    wrangler $WRANGLER_OUT"
+
+# From the cache itself, and from the address a guest uses, which may still have
+# an earlier answer.
+echo "==> Pushing the channel to $CACHIX_NAME …"
+push_channel
+for _from in "$CACHIX_URL" "$NIX_CACHE_URL"; do
+  echo "==> Fetching everything the channel needs from $_from …"
+  check_channel "$_from"
+done
+echo "==> Pinning the channel in $CACHIX_NAME …"
+pin_channel
 
 echo "==> Uploading MMU linux.iso → $BUCKET/linux/$VERSION/linux.iso …"
 # rclone, NOT wrangler: `wrangler r2 object put` hard-caps at 300 MiB, and the
@@ -727,21 +763,14 @@ rclone copyto "$INST_ISO_NOMMU" "r2:$BUCKET/linux/$INST_VERSION_NOMMU/linux-inst
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   echo "==> Keeping live compiler catalog → $NIX_CACHE_URL"
 else
-  echo "==> Uploading nix-wasm catalogs (pkgs.nix + paths.nix) → $BUCKET/linux/$VERSION/nix-cache/ …"
+  echo "==> Uploading nix-wasm catalogs (pkgs.nix + paths.nix) → $BUCKET/linux/$CATALOG_VERSION/nix-cache/ …"
   ( cd "$CACHE" && find . -maxdepth 1 -type f \( -name pkgs.nix -o -name paths.nix \) -print0 | while IFS= read -r -d '' f; do
       REL="${f#./}"
       echo "  uploading nix-cache/$REL …"
-      bunx "$WRANGLER" r2 object put "$BUCKET/linux/$VERSION/nix-cache/$REL" \
+      bunx "$WRANGLER" r2 object put "$BUCKET/linux/$CATALOG_VERSION/nix-cache/$REL" \
         --file "$CACHE/$REL" --content-type application/octet-stream --remote
     done )
 fi
-
-# Nothing points at this channel yet: a path that cannot be kept or fetched ends
-# the publish here, with the live channel as it was.
-echo "==> Pinning the channel in $CACHIX_NAME …"
-pin_channel
-echo "==> Fetching everything the channel needs from $NIX_CACHE_URL …"
-check_channel "$NIX_CACHE_URL"
 
 # Capture the CURRENTLY-live version first, so the verify can report the actual
 # old→new transition. Drift visibility: if this equals $VERSION, the build

@@ -26,7 +26,7 @@ TIMEOUT = 120
 # A narinfo is data from elsewhere: what it names is only ever asked for from
 # the same cache, and printed.
 STORE_PATH = re.compile(
-    r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]+", re.ASCII
+    r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]{1,211}", re.ASCII
 )
 NAR = re.compile(r"nar/[0-9A-Za-z][0-9A-Za-z._-]*", re.ASCII)
 
