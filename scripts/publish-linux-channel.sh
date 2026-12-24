@@ -26,6 +26,7 @@
 #
 # <*-v> = that linux.iso's sha256 (content-addressed → immutable, safe to cache
 # forever; republishing identical bytes is idempotent, new bytes get a fresh key).
+# The catalogs' <v> is the sha256 of the two of them, by the same rule.
 # `latest.json` retains the legacy top-level MMU fields for older yore-pc builds
 # and adds `defaultVariant` + `variants.{mmu,nommu}` for dual-mode clients.
 #
@@ -37,8 +38,8 @@
 #
 # On CI (publish-linux-channel.yml, x86_64, cachix/install-nix-action): `nix` needs
 # no sudo; CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID are present from secrets.
-# Locally: pass NIX_CMD for a root daemon, e.g.
-#   NIX_CMD="echo password | sudo -S nix" bash scripts/publish-linux-channel.sh
+# Locally: pass NIX_CMD for a root daemon (words, not shell text), e.g.
+#   sudo -v && NIX_CMD="sudo nix" bash scripts/publish-linux-channel.sh
 # Without CLOUDFLARE_API_TOKEN (or with DRY_RUN=true) the script is a DRY-RUN: it
 # builds, hashes, and prints the wrangler commands + the latest.json it WOULD
 # write, then exits 0 — uploading nothing.
@@ -75,11 +76,14 @@ set -euo pipefail
 # need to be reproducible.
 WRANGLER=wrangler@4.119.0
 
-NIX_CMD="${NIX_CMD:-nix}"
-NIX="$NIX_CMD --extra-experimental-features 'nix-command flakes'"
+# Commands are arrays, and nothing here is passed to `eval`: paths and names,
+# some of them downloaded, are only ever arguments.
+read -r -a NIX <<< "${NIX_CMD:-nix}"
+NIX+=(--extra-experimental-features 'nix-command flakes')
 # The binary cache nix-wasm.yml pushes every built artifact to, and the one the
 # artifact-provenance gate below queries. See CLAUDE.md §Caching.
-CACHIX_URL="${CACHIX_URL:-https://nix-wasm.cachix.org}"
+CACHIX_NAME="${CACHIX_NAME:-nix-wasm}"
+CACHIX_URL="${CACHIX_URL:-https://$CACHIX_NAME.cachix.org}"
 # Escape hatch for the gate (workflow input `allow_unpublished`). Only for a
 # DELIBERATE publish of artifacts CI has not built — see the gate's own header.
 ALLOW_UNPUBLISHED="${ALLOW_UNPUBLISHED:-false}"
@@ -113,14 +117,12 @@ except (IndexError, json.JSONDecodeError, TypeError):
 print(value if isinstance(value, str) else "")
 PY
   )
-  case "$LIVE_NIX_CACHE_URL" in
-    "$PUBLIC_BASE_URL"/cachix/*) ;;
-    *)
-      echo "ERROR: live nixCacheBaseUrl is missing or outside $PUBLIC_BASE_URL/cachix/." >&2
-      echo "       got: ${LIVE_NIX_CACHE_URL:-<empty>}" >&2
-      exit 1
-      ;;
-  esac
+  _live_version="${LIVE_NIX_CACHE_URL#"$PUBLIC_BASE_URL"/cachix/}"
+  if [ "$_live_version" = "$LIVE_NIX_CACHE_URL" ] || ! [[ "$_live_version" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: live nixCacheBaseUrl is not $PUBLIC_BASE_URL/cachix/<version>." >&2
+    echo "       got: ${LIVE_NIX_CACHE_URL@Q}" >&2
+    exit 1
+  fi
   echo "    reusing $LIVE_NIX_CACHE_URL"
 fi
 
@@ -138,8 +140,12 @@ fi
 echo "==> preflight (tools + credentials) …"
 command -v rclone >/dev/null || {
   echo "ERROR: rclone is not installed. linux.iso is uploaded with rclone" >&2
-  echo "       (it outgrew wrangler's 300 MiB single-file cap). In CI add:" >&2
-  echo "         - run: curl -fsSL https://rclone.org/install.sh | sudo bash" >&2
+  echo "       (it outgrew wrangler's 300 MiB single-file cap). In CI use" >&2
+  echo "       scripts/install-rclone.sh." >&2
+  exit 1
+}
+command -v cachix >/dev/null || {
+  echo "ERROR: cachix is not installed. The channel is pinned with it." >&2
   exit 1
 }
 _wr="$(bunx "$WRANGLER" --version 2>&1)" || {
@@ -219,11 +225,12 @@ _cache_probe() { # $1 = /nix/store/<hash>-name, $2 = label for messages
 }
 
 # --max-jobs 0 unless the gate is explicitly overridden (see below).
-NIX_BUILD_MODE="--max-jobs 0"
+NIX_BUILD_MODE=(--max-jobs 0)
 GATE_MISSING=""
 _provenance_attrs=(
   linux-image linux-image-nommu
   linux-installed-image linux-installed-image-nommu
+  wasm-system wasm-system-nommu
 )
 if [ "$REUSE_LIVE_NIX_CACHE" != "true" ]; then
   _provenance_attrs+=(wasm-binary-cache)
@@ -231,8 +238,7 @@ fi
 for _attr in "${_provenance_attrs[@]}"; do
   # Pure evaluation: `.outPath` needs no build, so a missing artifact costs
   # seconds here rather than an hour of `nix build`.
-  # shellcheck disable=SC2086
-  _path=$(eval "$NIX eval --raw '.#$_attr.outPath'") || {
+  _path=$("${NIX[@]}" eval --raw -- ".#$_attr.outPath") || {
     echo "ERROR: could not evaluate .#$_attr — the flake does not evaluate here." >&2
     exit 1
   }
@@ -272,8 +278,7 @@ REQUIRE_DRV_ROOTS="${REQUIRE_DRV_ROOTS:-true}"
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   echo "    REUSED   compiler catalog + .drv closures → $LIVE_NIX_CACHE_URL"
 else
-  # shellcheck disable=SC2086
-  _drv_roots=$(eval "$NIX build .#wasm-cache-drv-roots --no-link --print-out-paths") || {
+  _drv_roots=$("${NIX[@]}" build --no-link --print-out-paths -- .#wasm-cache-drv-roots) || {
     echo "ERROR: could not build .#wasm-cache-drv-roots (the toolchain .drv list)." >&2
     exit 1
   }
@@ -313,7 +318,7 @@ if [ -n "$GATE_MISSING" ]; then
     echo "    no CI job built or boot-smoked. Proceeding because you asked for it."
     echo "    Missing:$GATE_MISSING"
     echo ""
-    NIX_BUILD_MODE=""
+    NIX_BUILD_MODE=()
   else
     echo "" >&2
     echo "ERROR: this checkout's artifacts are not published yet — refusing to build them here." >&2
@@ -341,8 +346,7 @@ echo "==> Building .#linux-image (MMU) …"
 # all outputs are in the cache, so nothing legitimately needs building — and if
 # anything does, that means the premise changed under us and a hard failure is
 # the correct outcome, not an unvetted local rebuild.
-# shellcheck disable=SC2086
-IMG_STORE_MMU=$(eval "$NIX build .#linux-image $NIX_BUILD_MODE --print-out-paths --no-link")
+IMG_STORE_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-image)
 # make-iso9660-image emits the iso under $out/iso/; locate it robustly.
 ISO_MMU=$(find "$IMG_STORE_MMU" -name linux.iso -type f | head -1)
 [ -n "$ISO_MMU" ] && [ -f "$ISO_MMU" ] || {
@@ -350,37 +354,95 @@ ISO_MMU=$(find "$IMG_STORE_MMU" -name linux.iso -type f | head -1)
 }
 
 echo "==> Building .#linux-image-nommu …"
-# shellcheck disable=SC2086
-IMG_STORE_NOMMU=$(eval "$NIX build .#linux-image-nommu $NIX_BUILD_MODE --print-out-paths --no-link")
+IMG_STORE_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-image-nommu)
 ISO_NOMMU=$(find "$IMG_STORE_NOMMU" -name linux.iso -type f | head -1)
 [ -n "$ISO_NOMMU" ] && [ -f "$ISO_NOMMU" ] || {
   echo "ERROR: NOMMU linux.iso not found under $IMG_STORE_NOMMU" >&2; exit 1;
 }
 
 echo "==> Building .#linux-installed-image (MMU) …"
-# shellcheck disable=SC2086
-INST_STORE_MMU=$(eval "$NIX build .#linux-installed-image $NIX_BUILD_MODE --print-out-paths --no-link")
+INST_STORE_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-installed-image)
 INST_ISO_MMU=$(find "$INST_STORE_MMU" -name linux.iso -type f | head -1)
 [ -n "$INST_ISO_MMU" ] && [ -f "$INST_ISO_MMU" ] || {
   echo "ERROR: MMU preseeded linux.iso not found under $INST_STORE_MMU" >&2; exit 1;
 }
 
 echo "==> Building .#linux-installed-image-nommu …"
-# shellcheck disable=SC2086
-INST_STORE_NOMMU=$(eval "$NIX build .#linux-installed-image-nommu $NIX_BUILD_MODE --print-out-paths --no-link")
+INST_STORE_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-installed-image-nommu)
 INST_ISO_NOMMU=$(find "$INST_STORE_NOMMU" -name linux.iso -type f | head -1)
 [ -n "$INST_ISO_NOMMU" ] && [ -f "$INST_ISO_NOMMU" ] || {
   echo "ERROR: NOMMU preseeded linux.iso not found under $INST_STORE_NOMMU" >&2; exit 1;
 }
 
+# The systems those images start. A guest with a 9P root has none of the image's
+# store: it fetches this path, and everything it refers to, from the cache as it
+# first boots.
+echo "==> Building .#wasm-system + .#wasm-system-nommu …"
+SYSTEM_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-system)
+SYSTEM_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-system-nommu)
+
 CACHE=""
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   echo "==> Reusing live compiler catalog at $LIVE_NIX_CACHE_URL"
+  PACKAGES_NIX=$(curl -fsS --max-time 30 --retry 3 --retry-delay 2 "$LIVE_NIX_CACHE_URL/pkgs.nix")
 else
   echo "==> Building .#wasm-binary-cache …"
-  # shellcheck disable=SC2086
-  CACHE=$(eval "$NIX build .#wasm-binary-cache $NIX_BUILD_MODE --print-out-paths --no-link")
+  CACHE=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-binary-cache)
+  PACKAGES_NIX=$(cat "$CACHE/pkgs.nix")
 fi
+
+# ---- what the cache has to keep ----------------------------------------------
+# One "<pin name> <store path>" per line. The script refuses a catalog with
+# anything in it that is not a package or not a store path, and that ends the
+# publish. Off master CI pushes no .drv, so there none is asked for.
+_no_drvs=()
+[ "$REQUIRE_DRV_ROOTS" = "true" ] || _no_drvs=(--no-drvs)
+CHANNEL_ROOTS=$(python3 "$ROOT/scripts/channel-roots.py" "$SYSTEM_MMU" "$SYSTEM_NOMMU" \
+  "${_no_drvs[@]}" <<< "$PACKAGES_NIX")
+
+# The cache drops its least recently used paths once its storage is full, and
+# only a pin keeps one. A pin covers everything its path refers to; the last
+# three revisions stay, for computers that still have an earlier channel. Every
+# pin is a revision, the same path again included, so one that is already the
+# latest is left alone: publishing again would push an earlier channel out.
+pin_channel() {
+  local _name _path _latest
+  _latest=$(curl -fsS --max-time 30 --retry 3 --retry-delay 2 \
+    "https://app.cachix.org/api/v1/cache/$CACHIX_NAME/pin" | python3 -c '
+import json, sys
+for pin in json.load(sys.stdin):
+    print(pin["name"], (pin.get("lastRevision") or {}).get("storePath"))')
+  while read -r _name _path; do
+    if grep -Fxq -- "$_name $_path" <<< "$_latest"; then
+      echo "    $_name is pinned"
+      continue
+    fi
+    echo "    $_name → $_path"
+    cachix pin "$CACHIX_NAME" "$_name" "$_path" --keep-revisions 3 </dev/null
+  done <<< "$CHANNEL_ROOTS"
+}
+
+# Uploads whatever of it the cache does not have.
+push_channel() {
+  local _name _path
+  while read -r _name _path; do
+    echo "    $_name → $_path"
+    # Fetches the path if it is not here; never builds a .drv.
+    "${NIX[@]}" build --max-jobs 0 --no-link -- "$_path" </dev/null
+    cachix push "$CACHIX_NAME" "$_path" </dev/null
+  done <<< "$CHANNEL_ROOTS"
+}
+
+# Downloads all of it from $1, as a guest would.
+check_channel() {
+  local _paths
+  mapfile -t _paths < <(cut -d' ' -f2 <<< "$CHANNEL_ROOTS")
+  python3 "$ROOT/scripts/check-channel-paths.py" "$1" "${_paths[@]}" || {
+    echo "ERROR: $1 does not have everything this channel needs (named above)." >&2
+    echo "       latest.json is unchanged." >&2
+    exit 1
+  }
+}
 
 # ---------------------------------------------------------------------------
 # 2. Versions (= per-image content hashes) + minEngine (from runtime/abi.js)
@@ -415,7 +477,10 @@ INST_URL_NOMMU="$PUBLIC_BASE_URL/packages/linux/$INST_VERSION_NOMMU/linux-instal
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   NIX_CACHE_URL="$LIVE_NIX_CACHE_URL"
 else
-  NIX_CACHE_URL="$PUBLIC_BASE_URL/cachix/$VERSION"
+  # The catalogs have a version of their own, by their content: under the image's
+  # hash, new catalogs for an unchanged image would replace the live ones.
+  CATALOG_VERSION=$(cat "$CACHE/pkgs.nix" "$CACHE/paths.nix" | sha256sum | cut -d' ' -f1)
+  NIX_CACHE_URL="$PUBLIC_BASE_URL/cachix/$CATALOG_VERSION"
 fi
 
 # latest.json keeps the original top-level MMU pointer byte-for-field compatible
@@ -426,7 +491,8 @@ LATEST_JSON=$(python3 - \
   "$VERSION" "$MIN_ENGINE" "$NIX_CACHE_URL" "$IMG_URL_MMU" "$BYTES_MMU" "$SHA_MMU" \
   "$VERSION_NOMMU" "$IMG_URL_NOMMU" "$BYTES_NOMMU" "$SHA_NOMMU" \
   "$INST_VERSION_MMU" "$INST_URL_MMU" "$INST_BYTES_MMU" "$INST_SHA_MMU" \
-  "$INST_VERSION_NOMMU" "$INST_URL_NOMMU" "$INST_BYTES_NOMMU" "$INST_SHA_NOMMU" <<'PY'
+  "$INST_VERSION_NOMMU" "$INST_URL_NOMMU" "$INST_BYTES_NOMMU" "$INST_SHA_NOMMU" \
+  "$SYSTEM_MMU" "$SYSTEM_NOMMU" <<'PY'
 import json
 import sys
 
@@ -449,22 +515,26 @@ import sys
     installed_nommu_url,
     installed_nommu_bytes,
     installed_nommu_sha,
+    mmu_system,
+    nommu_system,
 ) = sys.argv[1:]
 
-def variant(version, url, size, sha):
+# "system" lets a client ask the cache for it before it downloads the image.
+def variant(version, url, size, sha, system):
     return {
         "version": version,
         "minEngine": int(min_engine),
         "nixCacheBaseUrl": cache_url,
         "image": {"url": url, "bytes": int(size), "sha256": sha},
+        "system": system,
     }
 
-mmu = variant(mmu_version, mmu_url, mmu_bytes, mmu_sha)
-nommu = variant(nommu_version, nommu_url, nommu_bytes, nommu_sha)
+mmu = variant(mmu_version, mmu_url, mmu_bytes, mmu_sha, mmu_system)
+nommu = variant(nommu_version, nommu_url, nommu_bytes, nommu_sha, nommu_system)
 installed_mmu = variant(installed_mmu_version, installed_mmu_url,
-                        installed_mmu_bytes, installed_mmu_sha)
+                        installed_mmu_bytes, installed_mmu_sha, mmu_system)
 installed_nommu = variant(installed_nommu_version, installed_nommu_url,
-                          installed_nommu_bytes, installed_nommu_sha)
+                          installed_nommu_bytes, installed_nommu_sha, nommu_system)
 pointer = {
     "schemaVersion": 3,
     "defaultVariant": "mmu",
@@ -542,23 +612,32 @@ if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ "${DRY_RUN:-}" = "true" ]; then
     echo "  # ONLY the nix-wasm catalogs (pkgs.nix + paths.nix); nars come from Cachix (#78)"
     ( cd "$CACHE" && find . -maxdepth 1 -type f \( -name pkgs.nix -o -name paths.nix \) -print0 | while IFS= read -r -d '' f; do
         REL="${f#./}"
-        echo "  bunx $WRANGLER r2 object put \"$BUCKET/linux/$VERSION/nix-cache/$REL\" \\"
+        echo "  bunx $WRANGLER r2 object put \"$BUCKET/linux/$CATALOG_VERSION/nix-cache/$REL\" \\"
         echo "    --file \"$CACHE/$REL\" --content-type application/octet-stream --remote"
       done )
     echo ""
   fi
+  echo "  # pushed to $CACHIX_NAME, fetched back, and pinned, before anything is uploaded"
+  sed 's/^/  /' <<< "$CHANNEL_ROOTS"
+  echo ""
   echo "  # flip the pointer LAST (served no-cache → picked up immediately)"
   echo "  printf '%s' '<latest.json above>' | bunx $WRANGLER r2 object put \\"
   echo "    \"$BUCKET/linux/latest.json\" --file - --content-type application/json --remote"
   echo ""
+  if [ "$ALLOW_UNPUBLISHED" != "true" ]; then
+    echo "==> Fetching everything the channel needs from $CACHIX_URL …"
+    check_channel "$CACHIX_URL"
+  fi
   echo "==> mmu=$VERSION nommu=$VERSION_NOMMU minEngine=$MIN_ENGINE"
   exit 0
 fi
 
 # ---------------------------------------------------------------------------
 # 4. Real upload — CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID must be set.
-#    Order matters: upload the immutable image + cache FIRST, flip latest.json
-#    LAST, so a client never resolves a pointer to bytes that aren't up yet.
+#    Order matters: push to the cache, fetch all of it back, pin it, upload the
+#    images and catalogs, and flip latest.json LAST. Everything before the flip
+#    has an address made from its own content, so a publish that fails leaves the
+#    live channel as it was.
 # ---------------------------------------------------------------------------
 
 # Preflight: wrangler must actually RUN. On too-old Node it prints a "requires
@@ -572,6 +651,17 @@ case "$WRANGLER_OUT" in
     echo "ERROR: wrangler cannot run in this environment:" >&2; echo "$WRANGLER_OUT" >&2; exit 1;;
 esac
 echo "    wrangler $WRANGLER_OUT"
+
+# From the cache itself, and from the address a guest uses, which may still have
+# an earlier answer.
+echo "==> Pushing the channel to $CACHIX_NAME …"
+push_channel
+for _from in "$CACHIX_URL" "$NIX_CACHE_URL"; do
+  echo "==> Fetching everything the channel needs from $_from …"
+  check_channel "$_from"
+done
+echo "==> Pinning the channel in $CACHIX_NAME …"
+pin_channel
 
 echo "==> Uploading MMU linux.iso → $BUCKET/linux/$VERSION/linux.iso …"
 # rclone, NOT wrangler: `wrangler r2 object put` hard-caps at 300 MiB, and the
@@ -673,11 +763,11 @@ rclone copyto "$INST_ISO_NOMMU" "r2:$BUCKET/linux/$INST_VERSION_NOMMU/linux-inst
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   echo "==> Keeping live compiler catalog → $NIX_CACHE_URL"
 else
-  echo "==> Uploading nix-wasm catalogs (pkgs.nix + paths.nix) → $BUCKET/linux/$VERSION/nix-cache/ …"
+  echo "==> Uploading nix-wasm catalogs (pkgs.nix + paths.nix) → $BUCKET/linux/$CATALOG_VERSION/nix-cache/ …"
   ( cd "$CACHE" && find . -maxdepth 1 -type f \( -name pkgs.nix -o -name paths.nix \) -print0 | while IFS= read -r -d '' f; do
       REL="${f#./}"
       echo "  uploading nix-cache/$REL …"
-      bunx "$WRANGLER" r2 object put "$BUCKET/linux/$VERSION/nix-cache/$REL" \
+      bunx "$WRANGLER" r2 object put "$BUCKET/linux/$CATALOG_VERSION/nix-cache/$REL" \
         --file "$CACHE/$REL" --content-type application/octet-stream --remote
     done )
 fi
@@ -691,12 +781,14 @@ fi
 PREV_LIVE="$(curl -fsS "$PUBLIC_BASE_URL/packages/linux/latest.json" 2>/dev/null || true)"
 PREV_VERSION=$(python3 - "$PREV_LIVE" <<'PY'
 import json
+import re
 import sys
 
 try:
-    print(json.loads(sys.argv[1]).get("version", ""))
-except (IndexError, json.JSONDecodeError, TypeError):
-    print("")
+    version = json.loads(sys.argv[1]).get("version", "")
+except (IndexError, json.JSONDecodeError, TypeError, AttributeError):
+    version = ""
+print(version if re.fullmatch("[0-9a-f]{64}", str(version)) else "")
 PY
 )
 
@@ -745,7 +837,7 @@ for attempt in 1 2 3 4 5; do
     echo "  expected MMU baseline   : $INST_VERSION_MMU" >&2
     echo "  expected NOMMU baseline : $INST_VERSION_NOMMU" >&2
     echo "  expected nixCacheBaseUrl: $NIX_CACHE_URL" >&2
-    echo "  live latest.json was   : $LIVE" >&2
+    echo "  live latest.json was   : ${LIVE@Q}" >&2
     exit 1
   fi
   sleep 3
