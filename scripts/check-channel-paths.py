@@ -12,6 +12,7 @@ Exit codes: 0 all there; 1 something is gone; 2 the cache could not be asked.
 """
 
 import concurrent.futures
+import re
 import sys
 import time
 import urllib.error
@@ -20,6 +21,14 @@ import urllib.request
 WORKERS = 8
 TRIES = 4
 TIMEOUT = 120
+
+
+# A narinfo is data from elsewhere: what it names is only ever asked for from
+# the same cache, and printed.
+STORE_PATH = re.compile(
+    r"/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[0-9A-Za-z+._?=-]+", re.ASCII
+)
+NAR = re.compile(r"nar/[0-9A-Za-z][0-9A-Za-z._-]*", re.ASCII)
 
 
 class Gone(Exception):
@@ -56,15 +65,24 @@ def check(base, path):
         key, _, value = line.partition(": ")
         info[key] = value.strip()
     if info.get("StorePath") != path:
-        raise Gone(f"{base}/{entry[:32]}.narinfo is for {info.get('StorePath')}")
+        raise Gone(f"{base}/{entry[:32]}.narinfo is for {info.get('StorePath')!r}")
+    if not NAR.fullmatch(info.get("URL", "")):
+        raise Gone(f"{base}/{entry[:32]}.narinfo has the URL {info.get('URL')!r}")
     size = fetch(f"{base}/{info['URL']}", sink=True)
     if info.get("FileSize") and int(info["FileSize"]) != size:
         raise Gone(f"{base}/{info['URL']} has {size} bytes, not {info['FileSize']}")
-    return [f"/nix/store/{name}" for name in info.get("References", "").split()], size
+    references = [f"/nix/store/{name}" for name in info.get("References", "").split()]
+    for reference in references:
+        if not STORE_PATH.fullmatch(reference):
+            raise Gone(f"{base}/{entry[:32]}.narinfo refers to {reference!r}")
+    return references, size
 
 
 def main(base, roots):
     base = base.rstrip("/")
+    for root in roots:
+        if not STORE_PATH.fullmatch(root):
+            sys.exit(f"ERROR: not a store path: {root!r}")
     seen = set(roots)
     gone, unasked, total = [], [], 0
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:

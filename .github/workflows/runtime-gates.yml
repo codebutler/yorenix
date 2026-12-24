@@ -10,10 +10,14 @@ on:
     branches: [master, 'claude/**']
     paths:
       - 'runtime/**'
+      - 'scripts/*.py'
+      - 'scripts/publish-linux-channel.sh'
       - '.github/workflows/runtime-gates.yml'
   pull_request:
     paths:
       - 'runtime/**'
+      - 'scripts/*.py'
+      - 'scripts/publish-linux-channel.sh'
       - '.github/workflows/runtime-gates.yml'
   workflow_dispatch:
 
@@ -34,6 +38,10 @@ jobs:
         working-directory: runtime
     steps:
       - uses: actions/checkout@v4
+
+      - name: Publish script tests
+        working-directory: scripts
+        run: python3 -m unittest channel_roots_test
 
       - uses: oven-sh/setup-bun@v2
 

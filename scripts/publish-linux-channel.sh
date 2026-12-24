@@ -37,8 +37,8 @@
 #
 # On CI (publish-linux-channel.yml, x86_64, cachix/install-nix-action): `nix` needs
 # no sudo; CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID are present from secrets.
-# Locally: pass NIX_CMD for a root daemon, e.g.
-#   NIX_CMD="echo password | sudo -S nix" bash scripts/publish-linux-channel.sh
+# Locally: pass NIX_CMD for a root daemon (words, not shell text), e.g.
+#   sudo -v && NIX_CMD="sudo nix" bash scripts/publish-linux-channel.sh
 # Without CLOUDFLARE_API_TOKEN (or with DRY_RUN=true) the script is a DRY-RUN: it
 # builds, hashes, and prints the wrangler commands + the latest.json it WOULD
 # write, then exits 0 — uploading nothing.
@@ -75,8 +75,10 @@ set -euo pipefail
 # need to be reproducible.
 WRANGLER=wrangler@4.119.0
 
-NIX_CMD="${NIX_CMD:-nix}"
-NIX="$NIX_CMD --extra-experimental-features 'nix-command flakes'"
+# Commands are arrays, and nothing here is passed to `eval`: paths and names,
+# some of them downloaded, are only ever arguments.
+read -r -a NIX <<< "${NIX_CMD:-nix}"
+NIX+=(--extra-experimental-features 'nix-command flakes')
 # The binary cache nix-wasm.yml pushes every built artifact to, and the one the
 # artifact-provenance gate below queries. See CLAUDE.md §Caching.
 CACHIX_NAME="${CACHIX_NAME:-nix-wasm}"
@@ -114,14 +116,12 @@ except (IndexError, json.JSONDecodeError, TypeError):
 print(value if isinstance(value, str) else "")
 PY
   )
-  case "$LIVE_NIX_CACHE_URL" in
-    "$PUBLIC_BASE_URL"/cachix/*) ;;
-    *)
-      echo "ERROR: live nixCacheBaseUrl is missing or outside $PUBLIC_BASE_URL/cachix/." >&2
-      echo "       got: ${LIVE_NIX_CACHE_URL:-<empty>}" >&2
-      exit 1
-      ;;
-  esac
+  _live_version="${LIVE_NIX_CACHE_URL#"$PUBLIC_BASE_URL"/cachix/}"
+  if [ "$_live_version" = "$LIVE_NIX_CACHE_URL" ] || ! [[ "$_live_version" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: live nixCacheBaseUrl is not $PUBLIC_BASE_URL/cachix/<version>." >&2
+    echo "       got: ${LIVE_NIX_CACHE_URL@Q}" >&2
+    exit 1
+  fi
   echo "    reusing $LIVE_NIX_CACHE_URL"
 fi
 
@@ -224,7 +224,7 @@ _cache_probe() { # $1 = /nix/store/<hash>-name, $2 = label for messages
 }
 
 # --max-jobs 0 unless the gate is explicitly overridden (see below).
-NIX_BUILD_MODE="--max-jobs 0"
+NIX_BUILD_MODE=(--max-jobs 0)
 GATE_MISSING=""
 _provenance_attrs=(
   linux-image linux-image-nommu
@@ -237,8 +237,7 @@ fi
 for _attr in "${_provenance_attrs[@]}"; do
   # Pure evaluation: `.outPath` needs no build, so a missing artifact costs
   # seconds here rather than an hour of `nix build`.
-  # shellcheck disable=SC2086
-  _path=$(eval "$NIX eval --raw '.#$_attr.outPath'") || {
+  _path=$("${NIX[@]}" eval --raw -- ".#$_attr.outPath") || {
     echo "ERROR: could not evaluate .#$_attr — the flake does not evaluate here." >&2
     exit 1
   }
@@ -278,8 +277,7 @@ REQUIRE_DRV_ROOTS="${REQUIRE_DRV_ROOTS:-true}"
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   echo "    REUSED   compiler catalog + .drv closures → $LIVE_NIX_CACHE_URL"
 else
-  # shellcheck disable=SC2086
-  _drv_roots=$(eval "$NIX build .#wasm-cache-drv-roots --no-link --print-out-paths") || {
+  _drv_roots=$("${NIX[@]}" build --no-link --print-out-paths -- .#wasm-cache-drv-roots) || {
     echo "ERROR: could not build .#wasm-cache-drv-roots (the toolchain .drv list)." >&2
     exit 1
   }
@@ -319,7 +317,7 @@ if [ -n "$GATE_MISSING" ]; then
     echo "    no CI job built or boot-smoked. Proceeding because you asked for it."
     echo "    Missing:$GATE_MISSING"
     echo ""
-    NIX_BUILD_MODE=""
+    NIX_BUILD_MODE=()
   else
     echo "" >&2
     echo "ERROR: this checkout's artifacts are not published yet — refusing to build them here." >&2
@@ -347,8 +345,7 @@ echo "==> Building .#linux-image (MMU) …"
 # all outputs are in the cache, so nothing legitimately needs building — and if
 # anything does, that means the premise changed under us and a hard failure is
 # the correct outcome, not an unvetted local rebuild.
-# shellcheck disable=SC2086
-IMG_STORE_MMU=$(eval "$NIX build .#linux-image $NIX_BUILD_MODE --print-out-paths --no-link")
+IMG_STORE_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-image)
 # make-iso9660-image emits the iso under $out/iso/; locate it robustly.
 ISO_MMU=$(find "$IMG_STORE_MMU" -name linux.iso -type f | head -1)
 [ -n "$ISO_MMU" ] && [ -f "$ISO_MMU" ] || {
@@ -356,24 +353,21 @@ ISO_MMU=$(find "$IMG_STORE_MMU" -name linux.iso -type f | head -1)
 }
 
 echo "==> Building .#linux-image-nommu …"
-# shellcheck disable=SC2086
-IMG_STORE_NOMMU=$(eval "$NIX build .#linux-image-nommu $NIX_BUILD_MODE --print-out-paths --no-link")
+IMG_STORE_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-image-nommu)
 ISO_NOMMU=$(find "$IMG_STORE_NOMMU" -name linux.iso -type f | head -1)
 [ -n "$ISO_NOMMU" ] && [ -f "$ISO_NOMMU" ] || {
   echo "ERROR: NOMMU linux.iso not found under $IMG_STORE_NOMMU" >&2; exit 1;
 }
 
 echo "==> Building .#linux-installed-image (MMU) …"
-# shellcheck disable=SC2086
-INST_STORE_MMU=$(eval "$NIX build .#linux-installed-image $NIX_BUILD_MODE --print-out-paths --no-link")
+INST_STORE_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-installed-image)
 INST_ISO_MMU=$(find "$INST_STORE_MMU" -name linux.iso -type f | head -1)
 [ -n "$INST_ISO_MMU" ] && [ -f "$INST_ISO_MMU" ] || {
   echo "ERROR: MMU preseeded linux.iso not found under $INST_STORE_MMU" >&2; exit 1;
 }
 
 echo "==> Building .#linux-installed-image-nommu …"
-# shellcheck disable=SC2086
-INST_STORE_NOMMU=$(eval "$NIX build .#linux-installed-image-nommu $NIX_BUILD_MODE --print-out-paths --no-link")
+INST_STORE_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#linux-installed-image-nommu)
 INST_ISO_NOMMU=$(find "$INST_STORE_NOMMU" -name linux.iso -type f | head -1)
 [ -n "$INST_ISO_NOMMU" ] && [ -f "$INST_ISO_NOMMU" ] || {
   echo "ERROR: NOMMU preseeded linux.iso not found under $INST_STORE_NOMMU" >&2; exit 1;
@@ -383,10 +377,8 @@ INST_ISO_NOMMU=$(find "$INST_STORE_NOMMU" -name linux.iso -type f | head -1)
 # store: it fetches this path, and everything it refers to, from the cache as it
 # first boots.
 echo "==> Building .#wasm-system + .#wasm-system-nommu …"
-# shellcheck disable=SC2086
-SYSTEM_MMU=$(eval "$NIX build .#wasm-system $NIX_BUILD_MODE --print-out-paths --no-link")
-# shellcheck disable=SC2086
-SYSTEM_NOMMU=$(eval "$NIX build .#wasm-system-nommu $NIX_BUILD_MODE --print-out-paths --no-link")
+SYSTEM_MMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-system)
+SYSTEM_NOMMU=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-system-nommu)
 
 CACHE=""
 if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
@@ -394,33 +386,18 @@ if [ "$REUSE_LIVE_NIX_CACHE" = "true" ]; then
   PACKAGES_NIX=$(curl -fsS --max-time 30 --retry 3 --retry-delay 2 "$LIVE_NIX_CACHE_URL/pkgs.nix")
 else
   echo "==> Building .#wasm-binary-cache …"
-  # shellcheck disable=SC2086
-  CACHE=$(eval "$NIX build .#wasm-binary-cache $NIX_BUILD_MODE --print-out-paths --no-link")
+  CACHE=$("${NIX[@]}" build "${NIX_BUILD_MODE[@]}" --print-out-paths --no-link -- .#wasm-binary-cache)
   PACKAGES_NIX=$(cat "$CACHE/pkgs.nix")
 fi
 
 # ---- what the cache has to keep ----------------------------------------------
-# One "<pin name> <store path>" per line: both systems, and for each package of
-# the catalog its output and its .drv (`nix-env -iA` substitutes the deriver
-# first). Off master CI pushes no .drv, so there none is asked for.
-CHANNEL_ROOTS=$(python3 - "$PACKAGES_NIX" "$REQUIRE_DRV_ROOTS" "$SYSTEM_MMU" "$SYSTEM_NOMMU" <<'PY'
-import re
-import sys
-
-catalog, with_drvs, mmu, nommu = sys.argv[1:]
-print("linux-system-mmu", mmu)
-print("linux-system-nommu", nommu)
-packages = re.findall(
-    r'^\s*([\w.+-]+) = \{.*?drvPath = "([^"]+)"; outPath = "([^"]+)"', catalog, re.M
-)
-if not packages:
-    sys.exit("ERROR: pkgs.nix lists no package.")
-for name, drv, out in packages:
-    print(f"linux-package-{name}", out)
-    if with_drvs == "true":
-        print(f"linux-package-{name}-drv", drv)
-PY
-)
+# One "<pin name> <store path>" per line. The script refuses a catalog with
+# anything in it that is not a package or not a store path, and that ends the
+# publish. Off master CI pushes no .drv, so there none is asked for.
+_no_drvs=()
+[ "$REQUIRE_DRV_ROOTS" = "true" ] || _no_drvs=(--no-drvs)
+CHANNEL_ROOTS=$(python3 "$ROOT/scripts/channel-roots.py" "$SYSTEM_MMU" "$SYSTEM_NOMMU" \
+  "${_no_drvs[@]}" <<< "$PACKAGES_NIX")
 
 # The cache drops its least recently used paths once its storage is full, and
 # only a pin keeps one. A pin covers everything its path refers to; the last
@@ -429,8 +406,8 @@ pin_channel() {
   local _name _path
   while read -r _name _path; do
     echo "    $_name → $_path"
-    # shellcheck disable=SC2086
-    eval "$NIX build '$_path' $NIX_BUILD_MODE --no-link" </dev/null
+    # Fetches the path if it is not here; never builds a .drv.
+    "${NIX[@]}" build --max-jobs 0 --no-link -- "$_path" </dev/null
     cachix push "$CACHIX_NAME" "$_path" </dev/null
     cachix pin "$CACHIX_NAME" "$_name" "$_path" --keep-revisions 3 </dev/null
   done <<< "$CHANNEL_ROOTS"
@@ -775,12 +752,14 @@ check_channel "$NIX_CACHE_URL"
 PREV_LIVE="$(curl -fsS "$PUBLIC_BASE_URL/packages/linux/latest.json" 2>/dev/null || true)"
 PREV_VERSION=$(python3 - "$PREV_LIVE" <<'PY'
 import json
+import re
 import sys
 
 try:
-    print(json.loads(sys.argv[1]).get("version", ""))
-except (IndexError, json.JSONDecodeError, TypeError):
-    print("")
+    version = json.loads(sys.argv[1]).get("version", "")
+except (IndexError, json.JSONDecodeError, TypeError, AttributeError):
+    version = ""
+print(version if re.fullmatch("[0-9a-f]{64}", str(version)) else "")
 PY
 )
 
@@ -829,7 +808,7 @@ for attempt in 1 2 3 4 5; do
     echo "  expected MMU baseline   : $INST_VERSION_MMU" >&2
     echo "  expected NOMMU baseline : $INST_VERSION_NOMMU" >&2
     echo "  expected nixCacheBaseUrl: $NIX_CACHE_URL" >&2
-    echo "  live latest.json was   : $LIVE" >&2
+    echo "  live latest.json was   : ${LIVE@Q}" >&2
     exit 1
   fi
   sleep 3
