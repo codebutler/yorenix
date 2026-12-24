@@ -4,6 +4,8 @@
 #   - /run/current-system + sw  (the profile indirection inittab/profile use)
 #   - /etc  = a per-file symlink tree with /etc/static indirection (setup-etc.pl
 #            pattern, in shell): each $sys/etc/<f> -> /etc/static/<f> -> store.
+#            /etc/profile has to stay a link: a host that serves the root sees a
+#            login shell follow it, and knows by that that the system is up.
 #   - service activation hooks (e.g. `base` service creates mutable runtime dirs
 #     /var/log, /var/run, /tmp, /root + utmp/wtmp).
 #   - #177 G5: yore-bootloader export hook.
